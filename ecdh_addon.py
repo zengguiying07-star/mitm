@@ -19,6 +19,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from typing import Optional
 
 from mitmproxy import contentviews, ctx, http
 from cryptography.hazmat.primitives import serialization
@@ -174,7 +175,7 @@ class ECDHDecryptedView:
     syntax_highlight = "yaml"
 
     @staticmethod
-    def _pick_plaintext(flow, http_message) -> str | None:
+    def _pick_plaintext(flow, http_message) -> Optional[str]:
         if flow is None or http_message is None:
             return None
         meta = getattr(flow, "metadata", None) or {}
