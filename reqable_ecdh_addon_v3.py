@@ -1,0 +1,1062 @@
+"""
+Reqable ECDH addon v3 for Kiti Android and Cava iOS.
+
+单文件版本：
+    - 内联 1.0 的 ECDH 握手、session 持久化、AES-GCM 打包/拆包。
+    - 根据握手路径自动选择 Kiti Android / Cava iOS profile。
+    - 握手完成后把 sessionId -> profile 持久化，后续请求按 profile 解密和重签。
+    - 适配 Kiti Header：X-Session-Id / X-Session-Sign / versionName 等。
+    - 适配 Cava Header：cava-session / x-session-id / cava-sign / cava-versionname 等。
+    - 支持在 Reqable 断点里把请求 body 直接改成明文 JSON，脚本会在发给服务端前自动
+      AES-GCM 加密成 {"data": "..."} 并按当前 Header 重新生成 cava-sign。
+    - 提供路径混淆工具：base58(AES-128-ECB-PKCS7("cava0430cava0430", path))。
+
+注意：
+    v3 不硬编码 token、deviceId、digitalId。签名永远使用当前请求 Header 里的值，
+    所以你在 Reqable 里改字段后，发出前会按当前 profile 重新签名。
+"""
+
+from reqable import *
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+# fcntl 在 macOS/Linux 上用来做跨进程文件锁；Windows 没有这个模块，
+# 降级为仅本进程锁（Windows 下 Reqable 跨进程 race 无解，但影响很小：
+# 只有"两个 QA 同时首次握手"才可能丢其中一人的 session）。
+try:
+    import fcntl
+    _HAS_FCNTL = True
+except ImportError:
+    _HAS_FCNTL = False
+
+
+LOG_DIR = Path.home() / "reqable_ecdh_logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+IV_LEN = 12
+IV_B64_LEN = 16
+
+_ENCRYPT_PLAINTEXT_RESPONSE = (
+    os.environ.get("ECDH3_ENCRYPT_PLAINTEXT_RESPONSE", "0") == "1"
+    or os.environ.get("ECDH2_ENCRYPT_PLAINTEXT_RESPONSE", "0") == "1"
+)
+
+
+def _safe_highlight(context, color) -> None:
+    """Reqable's context.highlight raises in some environments; swallow it."""
+    try:
+        context.highlight = color
+    except Exception:
+        pass
+
+
+def _safe_set_header(headers, name, value) -> None:
+    try:
+        headers[name] = value
+    except Exception:
+        pass
+
+
+# ==================== 全局状态 ====================
+# !!! 重要 !!!
+# Reqable 每个 HTTP 会话跑在独立的 Python 子进程/解释器中，模块级 dict **不跨请求共享**。
+# 这也是官方专门造 context.shared 的原因（但 context.shared 只够同一 session 的 req↔resp 传）。
+# 所以 ECDH 会话表必须持久化到磁盘，下一个请求进来重新 load。
+# 会话表文件用 JSON，key = sessionId，value = {sc, ss, ts, exp}：
+#   sc  = base64(shared_with_client)        —— mitm ↔ 客户端方向的 AES 密钥
+#   ss  = base64(shared_with_server)        —— mitm ↔ 真实服务端方向的 AES 密钥
+#   ts  = 握手完成时的 time.time()          —— 建立时间戳，仅用于日志/审计
+#   exp = 绝对过期时间戳（time.time() 语义）—— 由服务端握手响应的 expireSeconds 换算而来，
+#         严格模式：load 时按 exp 过滤过期条目，没有 exp 字段的旧 schema 数据一律丢弃。
+
+SESSIONS_FILE = LOG_DIR / ".sessions_v3.json"
+SESSIONS_LOCK_FILE = LOG_DIR / ".sessions_v3.lock"
+
+# 两层锁：
+#   1) threading.Lock —— 本 Python 进程内多线程同步（Reqable 脚本一般不开多线程，但便宜）
+#   2) fcntl.flock（见 _with_file_lock）—— 跨 Reqable 子进程序列化 read-modify-write，
+#      防止两个子进程并发 save 互相覆盖导致 session 丢失。
+#      rename 只保证"文件替换原子"，不防 lost-update，所以必须加 flock。
+_sessions_file_lock = threading.Lock()
+
+
+class Session:
+    __slots__ = ("session_id", "shared_with_client",
+                 "shared_with_server", "created_at", "expires_at",
+                 "profile_name")
+
+    def __init__(self, session_id, shared_with_client, shared_with_server,
+                 expires_at, created_at=None, profile_name="kiti-android"):
+        self.session_id = session_id
+        self.shared_with_client = shared_with_client
+        self.shared_with_server = shared_with_server
+        self.created_at = created_at if created_at is not None else time.time()
+        # 绝对时间戳（time.time() 语义），来自握手响应 expireSeconds + 当时 now。
+        self.expires_at = expires_at
+        self.profile_name = profile_name
+
+    @property
+    def profile(self):
+        return _profile_by_name(self.profile_name)
+
+
+def _load_sessions() -> dict:
+    """从磁盘 load 整张会话表。文件缺失/损坏都返回空表，不抛。"""
+    try:
+        if not SESSIONS_FILE.exists():
+            return {}
+        raw = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        out = {}
+        now = time.time()
+        for sid, d in raw.items():
+            exp = d.get("exp")
+            # 缺 exp 字段的是旧 schema 数据，一律视为过期丢弃（升级 path：重新握手）
+            if exp is None or now >= exp:
+                continue
+            profile_name = d.get("profile")
+            if profile_name is None:
+                profile_name = "kiti-android"
+            elif _profile_by_name(profile_name) is None:
+                logging.warning(
+                    "[ecdh] drop session %s with unknown profile=%r",
+                    sid, profile_name,
+                )
+                continue
+            out[sid] = Session(
+                session_id=sid,
+                shared_with_client=base64.b64decode(d["sc"]),
+                shared_with_server=base64.b64decode(d["ss"]),
+                expires_at=exp,
+                created_at=d.get("ts", now),
+                profile_name=profile_name,
+            )
+        return out
+    except Exception as exc:
+        logging.warning("[ecdh] load sessions failed: %s", exc)
+        return {}
+
+
+class _with_file_lock:
+    """跨进程排他锁上下文。fcntl 不可用时降级为仅 threading.Lock，Windows 友好。"""
+
+    def __init__(self, lock_path: Path):
+        self.lock_path = lock_path
+        self._fp = None
+
+    def __enter__(self):
+        if not _HAS_FCNTL:
+            return self
+        try:
+            self._fp = open(self.lock_path, "w")
+            fcntl.flock(self._fp.fileno(), fcntl.LOCK_EX)  # type: ignore[name-defined]
+        except Exception as exc:
+            logging.warning("[ecdh] flock acquire failed: %s (continue without cross-process lock)", exc)
+            if self._fp is not None:
+                try:
+                    self._fp.close()
+                except Exception:
+                    pass
+                self._fp = None
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fp is None:
+            return False
+        try:
+            fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)  # type: ignore[name-defined]
+        except Exception:
+            pass
+        try:
+            self._fp.close()
+        except Exception:
+            pass
+        return False
+
+
+def _atomic_write_sessions(serializable: dict) -> None:
+    """紧凑 JSON + tmp + rename；tmp 文件设为 0600，避免同机其他用户读到 shared key。"""
+    tmp = SESSIONS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(serializable), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        # Windows 上 chmod 语义不同，忽略；Unix 下 umask 异常也忽略，继续 rename。
+        pass
+    tmp.replace(SESSIONS_FILE)
+
+
+def _save_session(sess: Session) -> bool:
+    """
+    把单个 session 合并进磁盘表；跨进程靠 fcntl 序列化，写入用 tmp + rename 原子落地。
+    返回 True=落盘成功，False=失败（已打 error 日志）。
+    调用方必须检查返回值，不能把"落盘失败"当成"握手成功"继续给客户端返回被 mitm 改写过的响应，
+    否则客户端用 mitm 的 pub 建立 sharedC，而磁盘里没有对应 session，后续所有请求全线 unknown-session。
+    """
+    global _sessions_cache
+    with _sessions_file_lock, _with_file_lock(SESSIONS_LOCK_FILE):
+        try:
+            # 必须在持锁期间重新 load（不能用进程内 cache），否则 lost-update 又回来了
+            current = _load_sessions()
+            current[sess.session_id] = sess
+            serializable = {
+                sid: {
+                    "sc": base64.b64encode(s.shared_with_client).decode(),
+                    "ss": base64.b64encode(s.shared_with_server).decode(),
+                    "ts": s.created_at,
+                    "exp": s.expires_at,
+                    "profile": s.profile_name,
+                }
+                for sid, s in current.items()
+            }
+            _atomic_write_sessions(serializable)
+            # 写入成功后本进程 cache 随之失效，下次 _get_session 会重新 load。
+            # 虽然 Reqable 子进程模型下握手后通常进程即将退出，但保险起见失效一次。
+            _sessions_cache = None
+            return True
+        except Exception as exc:
+            logging.error("[ecdh] save session failed: %s", exc, exc_info=True)
+            return False
+
+
+# 进程内 session 缓存：命中时省一次磁盘读；miss 时必须重新 load。
+# Reqable 可能复用脚本进程处理多个 HTTP session：某个进程先读到空/旧表后，
+# 另一个进程完成握手并落盘，本进程的缓存不会自动失效。miss reload 能避免
+# "实际已经握手落盘，但长期 unknown-session"。
+_sessions_cache = None
+
+
+def _get_session(sid: str):
+    """按 sessionId 查。cache 命中走内存；miss 重新读盘吸收其他进程的新握手。"""
+    global _sessions_cache
+    if _sessions_cache is None:
+        _sessions_cache = _load_sessions()
+        _maybe_compact_sessions()
+
+    sess = _sessions_cache.get(sid)
+    if sess is not None:
+        return sess
+
+    # Cache miss 可能只是本进程的视图过旧：其他 Reqable 子进程刚完成握手并保存。
+    _sessions_cache = _load_sessions()
+    return _sessions_cache.get(sid)
+
+
+def _maybe_compact_sessions() -> None:
+    """
+    懒压缩：进程首次 load 时扫一眼磁盘，若过期条目 >50% 且总数 >10 就重写一次。
+    按 session 自身 exp 字段判断；老 schema（没 exp）也一律算过期清掉。
+    避免"长时间无人握手 → 过期条目永不清理 → 文件缓慢膨胀"。
+    有 flock 保护，并发安全；不触发条件时直接返回，几乎零开销。
+    """
+    def _is_alive(d, now):
+        exp = d.get("exp")
+        return exp is not None and now < exp
+
+    try:
+        if not SESSIONS_FILE.exists():
+            return
+        raw = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+        if len(raw) < 10:
+            return
+        now = time.time()
+        alive_count = sum(1 for d in raw.values() if _is_alive(d, now))
+        if alive_count * 2 >= len(raw):
+            return  # 大多数还活着，不值得重写
+
+        with _sessions_file_lock, _with_file_lock(SESSIONS_LOCK_FILE):
+            # 拿到锁后重新读一次，别的进程可能刚压缩过
+            raw2 = json.loads(SESSIONS_FILE.read_text(encoding="utf-8"))
+            alive = {sid: d for sid, d in raw2.items() if _is_alive(d, now)}
+            if len(alive) == len(raw2):
+                return
+            _atomic_write_sessions(alive)
+            print(f"[ecdh] compacted sessions: {len(raw2)} -> {len(alive)}")
+    except Exception as exc:
+        logging.warning("[ecdh] compact failed: %s", exc)
+
+
+# ==================== 工具函数 ====================
+
+def _gen_ec_keypair():
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_der = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return priv, pub_der
+
+
+def _serialize_priv(priv: ec.EllipticCurvePrivateKey) -> str:
+    """EC 私钥序列化成 b64(DER)，塞进 context.shared 用。"""
+    der = priv.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return base64.b64encode(der).decode()
+
+
+def _load_priv(b64_der: str) -> ec.EllipticCurvePrivateKey:
+    return serialization.load_der_private_key(base64.b64decode(b64_der), password=None)
+
+
+def _derive_shared(priv: ec.EllipticCurvePrivateKey, other_pub_der: bytes) -> bytes:
+    other_pub = serialization.load_der_public_key(other_pub_der)
+    shared = priv.exchange(ec.ECDH(), other_pub)
+    if len(shared) >= 32:
+        return shared[:32]
+    # NOTE: P-256 共享秘密恒为 32 字节，这段死分支仅用于防御。
+    #       右侧补 0 是故意复刻 Android/iOS/Java 端 Arrays.copyOf(sharedSecret, 32) 的行为。
+    #       不要改成左侧补 0，否则 key 会和三端对不上。
+    return shared.ljust(32, b"\x00")
+
+
+def _aes_gcm(key: bytes) -> AESGCM:
+    return AESGCM(key)
+
+
+def _split_iv_ct(data_str: str) -> tuple:
+    raw = base64.b64decode(data_str)
+    iv = raw[:IV_LEN]
+    ct = raw[IV_LEN:]
+    if len(iv) != IV_LEN:
+        raise ValueError(f"iv length {len(iv)} != {IV_LEN}")
+    return iv, ct
+
+
+def _pack_iv_ct(iv: bytes, ct: bytes) -> str:
+    return base64.b64encode(iv + ct).decode()
+
+
+def _read_body_text(body) -> str:
+    """统一从 Reqable HttpBody 里拿字符串，兼容 text/binary 两种。"""
+    if body.isNone:
+        return ""
+    if body.isText:
+        return body.payload or ""
+    if body.isBinary:
+        return (body.payload or b"").decode("utf-8", errors="replace")
+    raise ValueError(f"unsupported body type: {body.type}")
+
+
+def _write_body_json(body, obj) -> None:
+    """紧凑 JSON 写回 body，分隔符和 mitmproxy 版本保持一致。"""
+    body.text(json.dumps(obj, separators=(",", ":")))
+
+
+# ==================== handshake ====================
+
+def _handle_handshake_request(context, request):
+    """
+    客户端发来 {clientPubKey: <客户端 pub DER b64>}。
+    我们生成一对 "mitm-服务端朝向" 的 EC 密钥，把 clientPubKey 换成 mitm 的公钥发给上游，
+    同时把 mitm 的私钥 + 客户端原始 pub 暂存到 context.shared，等 onResponse 用。
+    """
+    try:
+        body_text = _read_body_text(request.body)
+        body = json.loads(body_text or "{}")
+        client_pub_der = base64.b64decode(body["clientPubKey"])
+
+        priv_s, pub_s_der = _gen_ec_keypair()
+
+        context.shared = {
+            "mitm_priv_server_side_b64": _serialize_priv(priv_s),
+            "client_pub_der_b64": base64.b64encode(client_pub_der).decode(),
+        }
+
+        body["clientPubKey"] = base64.b64encode(pub_s_der).decode()
+        _write_body_json(request.body, body)
+
+        print(f"[ecdh] handshake REQ rewritten, uid={context.uid[:8]}")
+        _safe_highlight(context, Highlight.teal)
+    except Exception as exc:
+        logging.error("[ecdh] handshake REQ failed: %s", exc, exc_info=True)
+        _safe_highlight(context, Highlight.red)
+        # 投毒：把 clientPubKey 改成明显非法值，让上游返回 400 / 业务错误。
+        # 比"静默放过原始 pubKey → client 和 server 绕过 mitm 直接握手成功 → mitm 看不到
+        # 任何后续加密流量" 要好定位得多。客户端看到握手失败会重试，下次就正常了。
+        try:
+            body_text = _read_body_text(request.body)
+            body = json.loads(body_text or "{}")
+            body["clientPubKey"] = "MITM_REWRITE_FAILED"
+            _write_body_json(request.body, body)
+        except Exception as exc2:
+            logging.warning("[ecdh] handshake REQ poison failed: %s", exc2)
+    return request
+
+
+def _poison_handshake_response(context, response, body, result, error_tag, poison_value):
+    """
+    握手响应失败时统一投毒 serverPubKey + 标红 + 加 X-MITM-Error 头。
+    目的：让客户端的握手响应解析失败立即重试，避免"真 serverPubKey 被放过去 →
+    客户端绕过 mitm 和真服务端握手成功 → mitm 看不到任何后续流量"的 silent bypass。
+    与 _handle_handshake_request 失败路径的处理保持对称。
+    """
+    _safe_highlight(context, Highlight.red)
+    _safe_set_header(response.headers, "X-MITM-Error", error_tag)
+    try:
+        result["serverPubKey"] = poison_value
+        body["result"] = result
+        _write_body_json(response.body, body)
+    except Exception as exc:
+        logging.warning("[ecdh] handshake RESP poison (%s) failed: %s", error_tag, exc)
+
+
+def _handle_handshake_response(context, response):
+    """
+    上游返回 {result: {serverPubKey, sessionId, expireSeconds}}。处理流程：
+      1. 用 _handle_handshake_request 里存好的 mitm 私钥 + 服务端 pub 推导 shared_with_server
+      2. 新生成一对 "mitm-客户端朝向" 的 EC 密钥，和客户端原始 pub 推导 shared_with_client
+      3. 严格校验 expireSeconds（必须正整数），非法时走 _poison_handshake_response：
+         serverPubKey = "MITM_INVALID_EXPIRE"，客户端握手失败后重试。
+      4. **先** _save_session 持久化到磁盘，成功后才改写响应 body 的 serverPubKey
+         —— 顺序颠倒会踩"落盘失败 + 握手看起来成功 + 客户端用 mitm pub 跑但磁盘没 session"这个陷阱。
+         落盘失败同样走投毒路径：serverPubKey = "MITM_PERSIST_FAILED"。
+      * 更底层异常（body parse 挂、shared 推导挂等）落到 except 分支：如果 body/result
+        已经解析出来也顺手投毒 "MITM_HANDSHAKE_ERROR"；更早期异常只能 log 后放过。
+    """
+    if not context.shared:
+        return response
+
+    # body / result 提到 try 外层，好让 except 分支也能访问做兜底投毒
+    body = None
+    result = None
+    try:
+        state = context.shared or {}
+        mitm_priv_s = _load_priv(state["mitm_priv_server_side_b64"])
+        client_pub_der = base64.b64decode(state["client_pub_der_b64"])
+
+        body_text = _read_body_text(response.body)
+        body = json.loads(body_text or "{}")
+        result = body.get("result") or {}
+        server_pub_der = base64.b64decode(result["serverPubKey"])
+        session_id = result["sessionId"]
+
+        # 严格模式：服务端必须返回正整数 expireSeconds。
+        # 协议漂移时宁可握手失败，也不要用"猜的 TTL"跑下去 ——
+        # 否则会出现"前 N 分钟正常、之后偶发 MAC fail"这种最难查的间歇性 bug。
+        try:
+            expire_sec = int(result.get("expireSeconds"))
+        except (TypeError, ValueError):
+            expire_sec = 0
+        if expire_sec <= 0:
+            logging.error(
+                "[ecdh] handshake RESP invalid expireSeconds=%r on %s -> poison serverPubKey",
+                result.get("expireSeconds"), context.host,
+            )
+            _poison_handshake_response(
+                context, response, body, result,
+                error_tag="invalid-expire",
+                poison_value="MITM_INVALID_EXPIRE",
+            )
+            return response
+
+        shared_server = _derive_shared(mitm_priv_s, server_pub_der)
+
+        priv_c, pub_c_der = _gen_ec_keypair()
+        shared_client = _derive_shared(priv_c, client_pub_der)
+
+        sess = Session(
+            session_id=session_id,
+            shared_with_client=shared_client,
+            shared_with_server=shared_server,
+            expires_at=time.time() + expire_sec,
+            profile_name=state.get("profile_name", "kiti-android"),
+        )
+
+        # 关键：先 save，save 成功才改 body。
+        # 如果颠倒顺序，save 失败时 body 已经被改写，客户端拿到"mitm 改写后的握手成功响应"
+        # 用 mitm 的 pub 建立 sharedC，但磁盘里根本没有这条 session，下一个加密请求开始
+        # 全线 unknown-session。真实根因（磁盘权限/满/JSON 损坏）被隐藏在"看起来正常的握手"背后。
+        if not _save_session(sess):
+            logging.error(
+                "[ecdh] session=%s persist FAILED on %s -> poison serverPubKey",
+                session_id, context.host,
+            )
+            _poison_handshake_response(
+                context, response, body, result,
+                error_tag="persist-failed",
+                poison_value="MITM_PERSIST_FAILED",
+            )
+            return response
+
+        # save 成功再改 body —— 客户端拿到 mitm 的 pub_c，后续加密请求用 sharedC，mitm 能解开。
+        result["serverPubKey"] = base64.b64encode(pub_c_der).decode()
+        body["result"] = result
+        _write_body_json(response.body, body)
+
+        print(
+            f"[ecdh] session={session_id} established on {context.host} | "
+            f"ttl={expire_sec}s | "
+            f"sc={shared_client.hex()[:16]} | ss={shared_server.hex()[:16]} | "
+            f"persisted -> {SESSIONS_FILE}"
+        )
+        _safe_highlight(context, Highlight.green)
+    except Exception as exc:
+        logging.error("[ecdh] handshake RESP failed: %s", exc, exc_info=True)
+        # 尽力兜底：如果 body/result 已经被解析出来，顺手也投毒，
+        # 避免底层异常路径下客户端拿到真 serverPubKey → 绕过 mitm 直接握手成功。
+        # body/result 还没拿到（极早期异常）就只能标红 + log 了事。
+        if body is not None and result is not None:
+            _poison_handshake_response(
+                context, response, body, result,
+                error_tag="handshake-error",
+                poison_value="MITM_HANDSHAKE_ERROR",
+            )
+        else:
+            _safe_highlight(context, Highlight.red)
+    return response
+
+
+PATH_AES_KEY = b"cava0430cava0430"
+BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+class Profile:
+    __slots__ = (
+        "name", "host_allowlist", "handshake_path", "session_header_aliases",
+        "sign_header_aliases", "sign_default_header", "sign_input_aliases",
+        "bypass_paths", "default_headers", "display_obfuscated_paths",
+    )
+
+    def __init__(
+        self,
+        name,
+        host_allowlist,
+        handshake_path,
+        session_header_aliases,
+        sign_header_aliases,
+        sign_default_header,
+        sign_input_aliases,
+        bypass_paths=(),
+        default_headers=None,
+        display_obfuscated_paths=False,
+    ):
+        self.name = name
+        self.host_allowlist = tuple(
+            h.rstrip(".").lower() for h in host_allowlist
+        )
+        self.handshake_path = handshake_path
+        self.session_header_aliases = tuple(session_header_aliases)
+        self.sign_header_aliases = tuple(sign_header_aliases)
+        self.sign_default_header = sign_default_header
+        self.sign_input_aliases = tuple(tuple(a) for a in sign_input_aliases)
+        self.bypass_paths = tuple(bypass_paths)
+        self.default_headers = dict(default_headers or {})
+        self.display_obfuscated_paths = display_obfuscated_paths
+
+
+PROFILE_KITI = Profile(
+    name="kiti-android",
+    host_allowlist=("appbak.test.4dim.ai", "appzb.test.4dim.ai"),
+    handshake_path="/kiti-gateway/api/anon/handshake",
+    session_header_aliases=("X-Session-Id", "x-session-id"),
+    sign_header_aliases=("X-Session-Sign", "x-session-sign"),
+    sign_default_header="X-Session-Sign",
+    sign_input_aliases=(
+        ("versionName", "versionname", "VersionName"),
+        ("digital-union-device-id",),
+        ("deviceId", "deviceid"),
+        ("TOKEN", "token"),
+    ),
+    bypass_paths=(
+        "/anon/handshake",
+        "/settings/batchGetCommonConfig",
+        "/kiti-report/app/reportV2",
+        "/kiti-report/app/reportTech",
+    ),
+)
+
+PROFILE_CAVA = Profile(
+    name="cava-ios",
+    host_allowlist=("open.test.cavachat.com", "api.cavachat.com"),
+    handshake_path="/v2/ai/file/status/refresh",
+    session_header_aliases=("cava-session", "x-session-id", "X-Session-Id"),
+    sign_header_aliases=("cava-sign", "X-Session-Sign", "x-session-sign"),
+    sign_default_header="cava-sign",
+    sign_input_aliases=(
+        ("cava-versionname", "versionName", "versionname", "VersionName"),
+        ("cava-digital-id", "digital-union-device-id"),
+        ("cava-deviceid", "deviceId", "deviceid"),
+        ("cava-token", "TOKEN", "token"),
+    ),
+    default_headers={
+        "app-id": "CAVA",
+        "cava-simcountry": "CN",
+        "cava-timezone": "Asia/Shanghai",
+        "user-agent": "Cava/1 CFNetwork/3860.500.112 Darwin/25.4.0",
+        "cava-versionname": "3.40.0",
+        "bundle-id": "123",
+        "cava-lang": "tr",
+        "cava-platform": "2",
+        "accept": "*/*",
+        "content-type": 'application/json; charset=utf-8; origin-type="application/json"',
+    },
+    display_obfuscated_paths=True,
+)
+
+PROFILES = (PROFILE_KITI, PROFILE_CAVA)
+_PROFILES_BY_NAME = {p.name: p for p in PROFILES}
+
+
+def _profile_by_name(name):
+    return _PROFILES_BY_NAME.get(name or "")
+
+
+def _normalise_path(path):
+    return (path or "").split("?", 1)[0]
+
+
+def _profile_for_handshake_path(path):
+    path_only = _normalise_path(path)
+    for profile in PROFILES:
+        if path_only == profile.handshake_path:
+            return profile
+    return None
+
+
+def _profile_for_request(context, request):
+    return _profile_for_handshake_path(request.path)
+
+
+def _session_ids_from_headers(headers):
+    values = []
+    seen = set()
+    for profile in PROFILES:
+        for name in profile.session_header_aliases:
+            value = _header_value(headers, (name,))
+            if value and value not in seen:
+                values.append(value)
+                seen.add(value)
+    return values
+
+
+def _session_for_headers(headers):
+    first_sid = None
+    for sid in _session_ids_from_headers(headers):
+        if first_sid is None:
+            first_sid = sid
+        sess = _get_session(sid)
+        if sess is None:
+            continue
+        profile = sess.profile
+        if profile is None:
+            logging.warning(
+                "[ecdh] ignore session %s with unknown profile=%r",
+                sid, sess.profile_name,
+            )
+            continue
+        return sid, sess, profile
+    return first_sid, None, None
+
+
+# ==================== Header helpers ====================
+
+def _header_value(headers, names):
+    for name in names:
+        try:
+            value = headers[name]
+        except Exception:
+            value = None
+        if value is not None and value != "":
+            return str(value)
+    return ""
+
+
+def _existing_header_name(headers, names, default_name):
+    for name in names:
+        try:
+            value = headers[name]
+        except Exception:
+            value = None
+        if value is not None:
+            return name
+    return default_name
+
+
+def _set_if_missing(headers, name, value):
+    try:
+        current = headers[name]
+    except Exception:
+        current = None
+    if current is None or current == "":
+        try:
+            headers[name] = value
+        except Exception:
+            pass
+
+
+def _ensure_default_headers(headers, profile):
+    for name, value in profile.default_headers.items():
+        _set_if_missing(headers, name, value)
+
+
+def _drop_content_length(headers):
+    for name in ("content-length", "Content-Length"):
+        try:
+            del headers[name]
+        except Exception:
+            pass
+
+
+def _get_session_id(headers, profile):
+    return _header_value(headers, profile.session_header_aliases)
+
+
+def _get_sign_header_name(headers, profile):
+    return _existing_header_name(
+        headers, profile.sign_header_aliases, profile.sign_default_header)
+
+
+def _compute_sign_plaintext(headers, profile):
+    parts = [_header_value(headers, aliases) for aliases in profile.sign_input_aliases]
+    return hashlib.md5("".join(parts).encode("utf-8")).hexdigest()
+
+
+def _compute_profile_sign(headers, shared, profile):
+    md5_hex = _compute_sign_plaintext(headers, profile)
+    sign_iv = os.urandom(IV_LEN)
+    ct = _aes_gcm(shared).encrypt(sign_iv, md5_hex.encode("utf-8"), None)
+    return _pack_iv_ct(sign_iv, ct)
+
+
+def _resign_request(headers, shared, profile):
+    sign_header = _get_sign_header_name(headers, profile)
+    headers[sign_header] = _compute_profile_sign(headers, shared, profile)
+
+
+# ==================== Body helpers ====================
+
+def _parse_json_or_none(text):
+    try:
+        return json.loads(text or "{}")
+    except Exception:
+        return None
+
+
+def _is_encrypted_envelope(obj):
+    return isinstance(obj, dict) and isinstance(obj.get("data"), str) and obj.get("data") != ""
+
+
+def _plaintext_bytes_from_edited_body(body_text):
+    parsed = _parse_json_or_none(body_text)
+    if isinstance(parsed, (dict, list)):
+        return json.dumps(parsed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return (body_text or "").encode("utf-8")
+
+
+def _can_request_omit_encrypted_data_v2(request, body_text):
+    method = (request.method or "").upper()
+    if method in ("GET", "HEAD", "OPTIONS"):
+        return True
+    return (body_text or "").strip() == ""
+
+
+def _pack_plaintext(body, plaintext, key):
+    new_iv = os.urandom(IV_LEN)
+    new_ct = _aes_gcm(key).encrypt(new_iv, plaintext, None)
+    body["data"] = _pack_iv_ct(new_iv, new_ct)
+    return body
+
+
+# ==================== Path obfuscation helpers ====================
+
+def _pkcs7_pad(data, block_size=16):
+    pad_len = block_size - (len(data) % block_size)
+    return data + bytes([pad_len]) * pad_len
+
+
+def _pkcs7_unpad(data):
+    if not data:
+        raise ValueError("empty padded data")
+    pad_len = data[-1]
+    if pad_len < 1 or pad_len > 16:
+        raise ValueError(f"invalid pkcs7 padding length {pad_len}")
+    if data[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("invalid pkcs7 padding bytes")
+    return data[:-pad_len]
+
+
+def _base58_encode(data):
+    n = int.from_bytes(data, "big")
+    out = ""
+    while n > 0:
+        n, rem = divmod(n, 58)
+        out = BASE58_ALPHABET[rem] + out
+    leading_zeros = len(data) - len(data.lstrip(b"\x00"))
+    return "1" * leading_zeros + (out or "1")
+
+
+def _base58_decode(text):
+    n = 0
+    for ch in text:
+        n = n * 58 + BASE58_ALPHABET.index(ch)
+    data = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+    leading_zeros = len(text) - len(text.lstrip("1"))
+    return b"\x00" * leading_zeros + data
+
+
+def obfuscate_path(path, key=PATH_AES_KEY):
+    """把明文路径混淆成 Cava open 网关路径，不带开头 slash。"""
+    plain = path.strip("/").encode("utf-8")
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    ct = encryptor.update(_pkcs7_pad(plain)) + encryptor.finalize()
+    return _base58_encode(ct)
+
+
+def deobfuscate_path(obfuscated, key=PATH_AES_KEY):
+    """把 Cava open 网关混淆路径还原成明文路径。"""
+    ct = _base58_decode(obfuscated.strip("/"))
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    padded = decryptor.update(ct) + decryptor.finalize()
+    return _pkcs7_unpad(padded).decode("utf-8")
+
+
+def _is_bypass_path_for_profile(path, profile):
+    p = _normalise_path(path)
+    for bp in profile.bypass_paths:
+        if not bp:
+            continue
+        if p == bp or p.startswith(bp.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _deobfuscated_path_for_display(path, profile=None):
+    """
+    仅用于抓包日志展示：客户端和服务端仍然收发混淆 path。
+    Cava open 网关的混淆 path 是单段 base58；普通明文路径/握手路径还原失败时原样返回。
+    """
+    if profile is None or not profile.display_obfuscated_paths:
+        return path
+    path_only, sep, query = path.partition("?")
+    candidate = path_only.strip("/")
+    if not candidate or "/" in candidate:
+        return path
+    try:
+        plain = deobfuscate_path(candidate)
+    except Exception:
+        return path
+    if not plain:
+        return path
+    display = "/" + plain.strip("/")
+    if sep:
+        display += sep + query
+    return display
+
+
+def _log_plaintext(context, tag, method, path, plaintext, profile):
+    display_path = _deobfuscated_path_for_display(path, profile)
+    display_path_only = display_path.split("?")[0]
+    original_path_only = path.split("?")[0]
+    try:
+        pretty = json.dumps(json.loads(plaintext), ensure_ascii=False, indent=2)
+    except Exception:
+        pretty = plaintext.decode("utf-8", errors="replace")
+
+    if display_path != path:
+        print(f"[ecdh3:{profile.name}] {tag} {method} {display_path} (obf: {original_path_only})\n{pretty}")
+    else:
+        print(f"[ecdh3:{profile.name}] {tag} {method} {display_path_only}\n{pretty}")
+
+    ts = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+    safe_path = display_path_only.strip("/").replace("/", "_") or "root"
+    uid = getattr(context, "uid", "nouid")[:8]
+    fname = f"{ts}_{uid}_{tag}_{safe_path}.json"
+    try:
+        (LOG_DIR / fname).write_text(pretty, encoding="utf-8")
+    except Exception as exc:
+        logging.warning("[ecdh3] write log failed: %s", exc)
+
+
+# ==================== Reqable hooks ====================
+
+def onRequest(context, request):
+    path = request.path
+    profile = _profile_for_request(context, request)
+
+    if profile is not None:
+        if _is_handshake_request(request, profile):
+            return _handle_handshake_request_for_profile(context, request, profile)
+        if _is_handshake_path(path, profile):
+            return request
+
+    sid, sess, profile = _session_for_headers(request.headers)
+    if not sid:
+        return request
+
+    if sess is None:
+        print(
+            f"[ecdh3] WARN unknown session id {sid} on "
+            f"{context.host}{path}, forwarding as-is"
+        )
+        _safe_highlight(context, Highlight.red)
+        return request
+
+    if _is_bypass_path_for_profile(path, profile):
+        return request
+
+    return _rewrite_encrypted_request(context, request, sess, profile)
+
+
+def onResponse(context, response):
+    request = response.request
+    profile = _profile_for_request(context, request)
+
+    if profile is not None:
+        if _is_handshake_response(context, request, profile):
+            return _handle_handshake_response_for_profile(context, response, profile)
+        if _is_handshake_path(request.path, profile):
+            return response
+
+    sid, sess, profile = _session_for_headers(request.headers)
+    if not sid:
+        return response
+
+    if sess is None:
+        print(
+            f"[ecdh3] WARN RESP unknown session {sid} on "
+            f"{request.path}, ciphertext unchanged"
+        )
+        _safe_highlight(context, Highlight.red)
+        _safe_set_header(response.headers, "X-MITM-Error", "unknown-session")
+        return response
+
+    if _is_bypass_path_for_profile(request.path, profile):
+        return response
+
+    return _rewrite_encrypted_response(context, response, sess, profile)
+
+
+def _handle_handshake_request_for_profile(context, request, profile):
+    request = _handle_handshake_request(context, request)
+    try:
+        shared = context.shared or {}
+        shared["profile_name"] = profile.name
+        context.shared = shared
+    except Exception:
+        pass
+    return request
+
+
+def _handle_handshake_response_for_profile(context, response, profile):
+    try:
+        shared = context.shared or {}
+        shared["profile_name"] = profile.name
+        context.shared = shared
+    except Exception:
+        pass
+    return _handle_handshake_response(context, response)
+
+
+def _is_handshake_request(request, profile):
+    if not _is_handshake_path(request.path, profile):
+        return False
+    try:
+        body_text = _read_body_text(request.body)
+        body = json.loads(body_text or "{}")
+        return isinstance(body, dict) and "clientPubKey" in body
+    except Exception:
+        return False
+
+
+def _is_handshake_response(context, request, profile):
+    if not _is_handshake_path(request.path, profile):
+        return False
+    state = context.shared or {}
+    return "mitm_priv_server_side_b64" in state and "client_pub_der_b64" in state
+
+
+def _is_handshake_path(path, profile):
+    return _normalise_path(path) == profile.handshake_path
+
+
+def _wipe_body_payload(body):
+    """Replace the body payload at the Python object level so the original
+    plaintext is unreachable even if Reqable's body.text() is misbehaving."""
+    body.payload = '{"data":"MITM_ENCRYPT_PENDING"}'
+    body.isNone = False
+    body.isText = True
+
+
+def _rewrite_encrypted_request(context, request, sess, profile):
+    try:
+        body_text = _read_body_text(request.body)
+        body = _parse_json_or_none(body_text)
+
+        if _is_encrypted_envelope(body):
+            _ensure_default_headers(request.headers, profile)
+            iv_in, ct_in = _split_iv_ct(body["data"])
+            plaintext = _aes_gcm(sess.shared_with_client).decrypt(iv_in, ct_in, None)
+            _log_plaintext(context, "REQ", request.method, request.path, plaintext, profile)
+            outbound_body = body
+        else:
+            if _can_request_omit_encrypted_data_v2(request, body_text):
+                return request
+            _ensure_default_headers(request.headers, profile)
+            plaintext = _plaintext_bytes_from_edited_body(body_text)
+            outbound_body = {}
+            _wipe_body_payload(request.body)
+            print(
+                f"[ecdh3:{profile.name}] REQ plaintext edit detected "
+                f"{request.method} {_deobfuscated_path_for_display(request.path, profile)}"
+            )
+
+        outbound_body = _pack_plaintext(outbound_body, plaintext, sess.shared_with_server)
+        _resign_request(request.headers, sess.shared_with_server, profile)
+        _write_body_json(request.body, outbound_body)
+        _drop_content_length(request.headers)
+
+        _safe_highlight(context, Highlight.blue)
+    except Exception as exc:
+        logging.error("[ecdh3:%s] encrypted REQ failed (%s): %s", profile.name, request.path, exc, exc_info=True)
+        _safe_highlight(context, Highlight.red)
+    return request
+
+
+def _rewrite_encrypted_response(context, response, sess, profile):
+    try:
+        body_text = _read_body_text(response.body)
+        body = _parse_json_or_none(body_text)
+
+        if _is_encrypted_envelope(body):
+            iv_in, ct_in = _split_iv_ct(body["data"])
+            plaintext = _aes_gcm(sess.shared_with_server).decrypt(iv_in, ct_in, None)
+            _log_plaintext(context, "RESP", response.request.method, response.request.path, plaintext, profile)
+            outbound_body = body
+        elif _ENCRYPT_PLAINTEXT_RESPONSE and body_text.strip():
+            plaintext = _plaintext_bytes_from_edited_body(body_text)
+            outbound_body = {}
+            print(
+                f"[ecdh3:{profile.name}] RESP plaintext edit detected "
+                f"{response.request.method} {_deobfuscated_path_for_display(response.request.path, profile)}"
+            )
+        else:
+            print(
+                f"[ecdh3:{profile.name}] WARN RESP missing body.data on "
+                f"{_deobfuscated_path_for_display(response.request.path, profile)}, passthrough"
+            )
+            _safe_highlight(context, Highlight.red)
+            _safe_set_header(response.headers, "X-MITM-Error", "missing-data")
+            return response
+
+        outbound_body = _pack_plaintext(outbound_body, plaintext, sess.shared_with_client)
+        _write_body_json(response.body, outbound_body)
+
+        _safe_highlight(context, Highlight.blue)
+    except Exception as exc:
+        logging.error("[ecdh3:%s] encrypted RESP failed (%s): %s", profile.name, response.request.path, exc, exc_info=True)
+        _safe_highlight(context, Highlight.red)
+    return response
