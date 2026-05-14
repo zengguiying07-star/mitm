@@ -95,7 +95,7 @@ def _derive_shared(priv: ec.EllipticCurvePrivateKey, other_pub_der: bytes) -> by
     if len(shared) >= 32:
         return shared[:32]
     # NOTE: P-256 共享秘密恒为 32 字节，这段死分支仅用于防御。
-    #       右侧补 0 是故意复刻 Android/iOS/Java 端 Arrays.copyOf(sharedSecret, 32) 的行为。
+    #       右侧补 0 是故意复刻客户端/Java 端 Arrays.copyOf(sharedSecret, 32) 的行为。
     #       不要改成左侧补 0（b"\x00" * (32 - len(shared)) + shared），否则 key 会和三端对不上。
     return shared.ljust(32, b"\x00")
 

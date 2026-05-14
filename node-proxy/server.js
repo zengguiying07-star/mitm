@@ -160,7 +160,7 @@ function deriveShared(privateKey, otherPubDer) {
   const shared = crypto.diffieHellman({ privateKey, publicKey: otherPub });
   if (shared.length >= 32) return shared.subarray(0, 32);
   // NOTE: P-256 共享秘密恒为 32 字节，这段死分支仅用于防御。
-  //       右侧补 0 是故意复刻 Android/iOS/Java 端 `Arrays.copyOf(sharedSecret, 32)` 的行为。
+  //       右侧补 0 是故意复刻客户端/Java 端 `Arrays.copyOf(sharedSecret, 32)` 的行为。
   //       不要改成左侧补 0，否则 key 会和三端对不上。
   const padded = Buffer.alloc(32);
   shared.copy(padded);
