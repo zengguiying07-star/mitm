@@ -4,7 +4,7 @@
  *   2) 业务往返 + sign 校验 + 响应原地解密
  *   3) 多 session：不同 token 应该握手两次
  *   4) TTL 过期重新握手
- *   5) FORWARD_PREFIX 路由 + /__health + /__session
+ *   5) /kiti 和 /cava profile 路由 + /__health + /__session
  */
 'use strict';
 
@@ -16,6 +16,7 @@ const path = require('path');
 
 const IV_LEN = 12, IV_B64_LEN = 16, TAG_LEN = 16;
 const SIGN_HEADERS = ['versionname', 'digital-union-device-id', 'deviceid', 'token'];
+const CAVA_SIGN_HEADERS = ['cava-versionname', 'cava-digital-id', 'cava-deviceid', 'cava-token'];
 
 function aesEnc(key, iv, pt) {
   const c = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -48,13 +49,15 @@ const proxyPort = 19091;
 // 模拟上游：按 sessionId 维护多 session
 const upstreamSessions = new Map(); // sessionId -> sharedKey
 let handshakeCount = 0;
+let lastBusinessUrl = '';
 
 const fakeServer = http.createServer(async (req, res) => {
   const chunks = [];
   req.on('data', c => chunks.push(c));
   req.on('end', () => {
     const body = Buffer.concat(chunks).toString('utf8');
-    if (req.url.includes('/kiti-gateway/api/anon/handshake')) {
+    if (req.url.includes('/kiti-gateway/api/anon/handshake') ||
+        req.url.includes('/v2/ai/file/status/refresh')) {
       handshakeCount++;
       const j = JSON.parse(body);
       const clientPubDer = Buffer.from(j.clientPubKey, 'base64');
@@ -78,7 +81,9 @@ const fakeServer = http.createServer(async (req, res) => {
       return;
     }
 
-    const sid = req.headers['x-session-id'];
+    lastBusinessUrl = req.url;
+    const isCava = !!req.headers['cava-session'];
+    const sid = req.headers['x-session-id'] || req.headers['cava-session'];
     const sharedKey = upstreamSessions.get(sid);
     if (!sharedKey) {
       res.statusCode = 401;
@@ -91,9 +96,9 @@ const fakeServer = http.createServer(async (req, res) => {
     const pt = aesDec(sharedKey, iv, ct);
 
     // 验签
-    const parts = SIGN_HEADERS.map(h => req.headers[h] || '');
+    const parts = (isCava ? CAVA_SIGN_HEADERS : SIGN_HEADERS).map(h => req.headers[h] || '');
     const md5hex = crypto.createHash('md5').update(parts.join(''), 'utf8').digest('hex');
-    const sign = req.headers['x-session-sign'];
+    const sign = req.headers['x-session-sign'] || req.headers['cava-sign'];
     let signPlain = '';
     try {
       const { iv: signIv, ct: signCt } = splitIvCt(sign || '');
@@ -114,7 +119,7 @@ const fakeServer = http.createServer(async (req, res) => {
     const respPlain = Buffer.from(JSON.stringify({
       echo: JSON.parse(pt.toString()),
       sessionUsed: sid,
-      token: req.headers['token'],
+      token: req.headers['token'] || req.headers['cava-token'],
     }));
     const rIv = crypto.randomBytes(IV_LEN);
     const rCt = aesEnc(sharedKey, rIv, respPlain);
@@ -177,7 +182,6 @@ async function main() {
       LISTEN_PORT: String(proxyPort),
       LISTEN_HOST: '127.0.0.1',
       TARGET_BASE: `http://127.0.0.1:${fakeUpstreamPort}`,
-      FORWARD_PREFIX: '/proxy',
       // TTL 通过 fake upstream 返回的 expireSeconds=2 控制（严格模式下本地不再有 fallback）
     },
     stdio: ['ignore', 'inherit', 'inherit'],
@@ -187,14 +191,14 @@ async function main() {
   let failed = false;
 
   try {
-    // ---- 1. 健康检查 + 路径前缀守门 ----
+    // ---- 1. 健康检查 + profile 路径前缀守门 ----
     const h = await get(proxyPort, '/__health');
     console.log('[test] /__health:', h.body);
     assert(h.status === 200, '__health status');
 
     const notFound = await post(proxyPort, '/api/foo', {});
-    assert(notFound.status === 404, 'expect 404 when not under FORWARD_PREFIX');
-    console.log('[test] FORWARD_PREFIX 守门 OK');
+    assert(notFound.status === 404, 'expect 404 when not under /kiti or /cava');
+    console.log('[test] profile 路由守门 OK');
 
     // ---- 2. 自动握手 + 业务调用（明文进明文出） ----
     const headersA = {
@@ -203,7 +207,7 @@ async function main() {
       deviceid: 'dev-A',
       token: 'tok-AAA',
     };
-    const r1 = await post(proxyPort, '/proxy/api/foo/bar', { hello: 'world', n: 42 }, headersA);
+    const r1 = await post(proxyPort, '/kiti/api/foo/bar', { hello: 'world', n: 42 }, headersA);
     console.log('[test] biz r1:', r1.body);
     const j1 = JSON.parse(r1.body);
     assert(r1.status === 200, 'biz status');
@@ -213,14 +217,14 @@ async function main() {
     assert(handshakeCount === 1, `auto-handshake 1 次, got ${handshakeCount}`);
 
     // ---- 3. 同 session 复用 ----
-    const r2 = await post(proxyPort, '/proxy/api/foo/bar', { again: true }, headersA);
+    const r2 = await post(proxyPort, '/kiti/api/foo/bar', { again: true }, headersA);
     JSON.parse(r2.body);
     assert(handshakeCount === 1, `复用 session 不重复握手, got ${handshakeCount}`);
     console.log('[test] session 复用 OK');
 
     // ---- 4. 不同 token → 不同 session ----
     const headersB = { ...headersA, token: 'tok-BBB' };
-    const r3 = await post(proxyPort, '/proxy/api/foo/bar', { who: 'B' }, headersB);
+    const r3 = await post(proxyPort, '/kiti/api/foo/bar', { who: 'B' }, headersB);
     const j3 = JSON.parse(r3.body);
     assert(j3.data.token === 'tok-BBB');
     assert(handshakeCount === 2, `不同 token 重新握手, got ${handshakeCount}`);
@@ -238,7 +242,7 @@ async function main() {
 
     // 过期后先查一下，token-B 没再用，它过期的那条应该不会被主动清（下次命中才清）
     // 现在只调 A，触发 A 的 expired 分支清理 + 重新握手
-    const r4 = await post(proxyPort, '/proxy/api/foo/bar', { after: 'ttl' }, headersA);
+    const r4 = await post(proxyPort, '/kiti/api/foo/bar', { after: 'ttl' }, headersA);
     JSON.parse(r4.body);
     assert(handshakeCount === 3, `TTL 过期应重新握手, got ${handshakeCount}`);
     console.log('[test] TTL 自动重新握手 OK');
@@ -251,7 +255,7 @@ async function main() {
     console.log('[test] 过期主动清理 OK, 当前 sessions:', sj2.count);
 
     // ---- 6b. 上游强制 gzip 响应，代理要能解压 + 解密 ----
-    const rGz = await post(proxyPort, '/proxy/gz/api/echo', { gz: 'please' }, headersA);
+    const rGz = await post(proxyPort, '/kiti/gz/api/echo', { gz: 'please' }, headersA);
     const jGz = JSON.parse(rGz.body);
     assert(rGz.status === 200, 'gzip resp status');
     assert(jGz.data && jGz.data.echo && jGz.data.echo.gz === 'please',
@@ -259,7 +263,7 @@ async function main() {
     console.log('[test] 上游强制 gzip 解压 OK');
 
     // ---- 7. 手动握手强制刷新 ----
-    const hs = await post(proxyPort, '/proxy/kiti-gateway/api/anon/handshake', {}, headersA);
+    const hs = await post(proxyPort, '/kiti/kiti-gateway/api/anon/handshake', {}, headersA);
     console.log('[test] 手动握手:', hs.body);
     assert(handshakeCount === 4, `手动握手应强制重建, got ${handshakeCount}`);
 
@@ -268,6 +272,22 @@ async function main() {
     const cj = JSON.parse(cleared.body);
     assert(cj.cleared >= 1, 'cleared');
     console.log('[test] DELETE /__session OK');
+
+    // ---- 9. Cava profile：同一个 node 服务通过 /cava 前缀选择 cava-session/cava-sign + path obfuscation ----
+    const cavaHeaders = {
+      'cava-digital-id': 'cava-duid',
+      'cava-deviceid': 'cava-device',
+      'cava-token': 'cava-token-A',
+    };
+    const cavaResp = await post(proxyPort, '/cava/v2/chat/send?x=1', { cava: true }, cavaHeaders);
+    const cavaJson = JSON.parse(cavaResp.body);
+    assert(cavaResp.status === 200, 'cava biz status');
+    assert(cavaJson.data.echo.cava === true, 'cava data 原地解密');
+    assert(cavaJson.data.token === 'cava-token-A', 'cava-token 透传到上游');
+    assert(!lastBusinessUrl.startsWith('/v2/chat/send'), `Cava path 应该被混淆，got ${lastBusinessUrl}`);
+    assert(/^\/[1-9A-HJ-NP-Za-km-z]+(\?.*)?$/.test(lastBusinessUrl),
+      `Cava 上游路径应是单段 base58，got ${lastBusinessUrl}`);
+    console.log('[test] Cava profile + 路径混淆 OK');
 
     console.log('\n[test] >>> ALL PASS <<<');
   } catch (e) {

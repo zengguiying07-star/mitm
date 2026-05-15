@@ -4,7 +4,7 @@
 
 本仓库提供三种入口：
 
-- `ecdh_addon.py`：mitmproxy addon，手机/App 流量经 mitmproxy 代理后，在 Web/TUI/日志里查看明文。
+- `mitm_ecdh_addon.py`：mitmproxy addon，手机/App 流量经 mitmproxy 代理后，在 Web/TUI/日志里查看明文。
 - `reqable_ecdh_addon.py`：Reqable 脚本版，适合直接用 Reqable 抓包和看明文日志。
 - `node-proxy/`：本地 HTTP 代理，给 Apifox/Postman/JMeter 发明文请求，本服务自动握手、加密转发、解密响应。
 
@@ -25,8 +25,8 @@ mitmproxy / Reqable 模式会拆成两段握手：
 
 - 握手请求里的 `clientPubKey` 会替换成 MITM 面向服务端的公钥。
 - 握手响应里的 `serverPubKey` 会替换成 MITM 面向客户端的公钥。
-- 之后请求用 `X-Session-Id` 查 session，用客户端侧 key 解密，再用服务端侧 key 重加密。
-- `X-Session-Sign` 会按配置顺序重新计算，避免上游验签失败。
+- 之后请求用当前 profile 的 session header 查 session，用客户端侧 key 解密，再用服务端侧 key 重加密。
+- 当前 profile 的 sign header 会按配置顺序重新计算，避免上游验签失败。
 
 Node 代理模式不接入手机链路，而是让调试工具发明文：
 
@@ -78,8 +78,8 @@ sequenceDiagram
     S-->>P: {sessionId, serverPubKey: S_pub, expireSeconds}
     Note over P: shared = ECDH(P_priv, S_pub)<br/>缓存 sessionId/shared/TTL
 
-    Note over P: 用 shared 加密明文 body 为 data<br/>写 X-Session-Id<br/>写 X-Session-Sign
-    P->>S: 业务请求<br/>data(shared) + X-Session-Id + X-Session-Sign
+    Note over P: 用 shared 加密明文 body 为 data<br/>写 profile session/sign headers
+    P->>S: 业务请求<br/>data(shared) + profile session/sign headers
     S-->>P: 业务响应<br/>data(shared)
     Note over P: 解密响应 data<br/>把 data 原地替换为明文 JSON/字符串
     P-->>T: 业务响应<br/>明文 data + 透传字段
@@ -95,7 +95,7 @@ Node 代理只维护自己和服务端之间的一段 ECDH session，不需要�
 - 密文格式：`ciphertext || tag`
 - AES key：ECDH shared secret 原始 32 字节，对齐 Java `Arrays.copyOf(sharedSecret, 32)`
 - `data` 字段：`Base64(iv) + Base64(ciphertext+tag)`，前 16 字符固定是 IV
-- `X-Session-Sign`：`Base64(iv) + Base64(AES-GCM(md5_hex_lower)+tag)`，sign 使用独立随机 IV
+- sign header：`Base64(iv) + Base64(AES-GCM(md5_hex_lower)+tag)`，sign 使用独立随机 IV
 - Session TTL：严格使用服务端握手响应里的 `result.expireSeconds`
 
 如果服务端不返回正整数 `expireSeconds`，三端都会让握手失败，不再使用本地兜底 TTL。
@@ -112,13 +112,13 @@ pip install -r requirements.txt
 
 ```bash
 # 命令行
-mitmdump -s ecdh_addon.py
+mitmdump -s mitm_ecdh_addon.py
 
 # 交互式 TUI
-mitmproxy -s ecdh_addon.py
+mitmproxy -s mitm_ecdh_addon.py
 
 # Web 界面
-mitmweb -s ecdh_addon.py
+mitmweb -s mitm_ecdh_addon.py
 ```
 
 手机端配置：
@@ -182,8 +182,10 @@ TARGET_BASE=https://appzb.test.4dim.ai node server.js
 
 测试工具配置：
 
-- baseURL 指向 `http://127.0.0.1:8888{FORWARD_PREFIX}`
-- 业务接口直接发送明文 body
+- baseURL 指向 `http://127.0.0.1:8888`
+- Kiti 业务接口使用 `/kiti/<真实业务路径>`，例如 `/kiti/kiti-chat/xxx`
+- Cava 业务接口使用 `/cava/<真实业务路径>`，例如 `/cava/v2/chat/send`
+- 请求 body 直接发送明文 JSON
 - 代理会自动握手、加密请求、转发上游、解密响应
 - 响应里的 `data` 会被原地替换为明文 JSON 或字符串，其它字段尽量透传
 
@@ -209,21 +211,20 @@ LAST_BUFFER_SIZE=50
 
 ## 配置项
 
-Python 脚本在文件顶部配置：
+Python 脚本内置 Kiti / Cava 两套 profile：
 
-- `HANDSHAKE_PATH`：握手接口路径。
-- `HOST_ALLOWLIST`：只处理指定域名，避免误伤其它流量。
-- `BYPASS_PATHS`：明文本来就不走 AES 通道的接口，命中后原样透传。
-- `SIGN_HEADER_ORDER`：签名字段拼接顺序，默认 `versionname + digital-union-device-id + deviceid + token`。
+- Kiti：`/kiti-gateway/api/anon/handshake`、`X-Session-Id` / `X-Session-Sign`。
+- Cava：`/v2/ai/file/status/refresh`、`cava-session` / `cava-sign`，并按 Reqable 版逻辑展示反混淆路径。
+- 已知 session 会按握手时保存的 profile 解密和重签；不要再靠 host 推断业务请求 profile。
 - `LOG_DIR`：明文 JSON 落盘目录。
 
 Node 代理通过 `node-proxy/.env` 配置：
 
 - `LISTEN_HOST` / `LISTEN_PORT`：本地代理监听地址。
-- `TARGET_BASE`：真实业务服务端 base URL。
-- `HANDSHAKE_PATH`：握手接口路径。
-- `FORWARD_PREFIX`：本地代理路径前缀，空字符串表示透明转发。
-- `SIGN_HEADER_ORDER`：签名字段拼接顺序，逗号分隔。
+- `TARGET_BASE`：默认真实业务服务端 base URL。
+- `KITI_TARGET_BASE` / `CAVA_TARGET_BASE`：可选，分别覆盖 Kiti / Cava 上游；不设置时回落到 `TARGET_BASE`。
+- 本地路径前缀固定选择 profile：`/kiti/...` 走 Kiti，`/cava/...` 走 Cava。
+- profile 协议项只认显式前缀覆盖，例如 `KITI_SIGN_HEADER_ORDER`、`CAVA_SIGN_HEADER_ORDER`、`KITI_HANDSHAKE_PATH`、`CAVA_HANDSHAKE_PATH`；旧的全局 `HANDSHAKE_PATH` / `SIGN_HEADER_ORDER` 不会影响 `/kiti` 和 `/cava` 路由。
 - `UPSTREAM_TIMEOUT_MS`：上游请求超时。
 - `INSECURE_UPSTREAM=1`：允许上游 HTTPS 自签证书。
 
@@ -232,7 +233,7 @@ Node 代理通过 `node-proxy/.env` 配置：
 Python 语法检查：
 
 ```bash
-python -m py_compile ecdh_addon.py reqable_ecdh_addon.py
+python -m py_compile mitm_ecdh_addon.py reqable_ecdh_addon.py
 ```
 
 Node 代理端到端 smoke test：
@@ -251,7 +252,7 @@ npm test
 - 握手路径不一致：打开 Reqable 的 `ECDH_SNIFF=1` 或看 mitmproxy `[ecdh]` 日志确认真实路径。
 - `expireSeconds` 缺失或非法：握手会失败，需要服务端返回正整数 TTL。
 - 公钥格式不是 SPKI DER：如果客户端使用 iOS `x963Representation` 这类 65 字节原始点，需要把 `_derive_shared` 改成 `ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)`。
-- sign 校验失败：核对 `SIGN_HEADER_ORDER`、header 大小写、缺失字段是否按空串处理，三端必须一致。
+- sign 校验失败：核对对应 profile 的 sign 字段顺序、header 大小写、缺失字段是否按空串处理，三端必须一致。
 - unknown session：通常是握手没有被 MITM 成功改写、session 过期、Reqable session 文件落盘失败，或抓包工具重启后客户端复用了旧 `X-Session-Id`。
 - 中途连接 Reqable 后出现 unknown session：如果 App 启动后才接入抓包工具，原 ECDH 握手已经在 App 和服务端之间完成，MITM 没有参与这次握手，磁盘里也不会有对应 session；此时无法补解旧密文。连接 Reqable 后需要重启 App、重新登录，或触发 App 的 session 重建流程，让新的握手经过脚本。
 - 上游返回压缩内容：Node 代理会尝试 gzip/br/deflate 解压；Python 抓包模式通常由代理工具自身处理展示。

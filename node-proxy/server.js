@@ -10,12 +10,14 @@
  *   或者：TARGET_BASE=https://xxx node server.js
  *
  * 客户端用法：
- *   设 baseURL = http://127.0.0.1:8888{FORWARD_PREFIX}
- *   - 业务接口：直接发明文 body，本服务自动握手 + 加密；上游返回后原地把 data 字段
+ *   设 baseURL = http://127.0.0.1:8888
+ *   - Kiti 业务接口：POST /kiti/<真实业务路径>
+ *   - Cava 业务接口：POST /cava/<真实业务路径>
+ *   - 业务接口直接发明文 body，本服务自动握手 + 加密；上游返回后原地把 data 字段
  *     替换成解密后的明文 JSON，其它字段透传，状态码/header 也透传，看起来跟真接口一样
- *   - 握手接口：手动 POST {handshakePath} 强制重建 session（一般不用，会自动）
+ *   - 手动握手：POST /kiti/kiti-gateway/api/anon/handshake 或 /cava/v2/ai/file/status/refresh
  *
- * 管理接口（始终在根路径，不受 FORWARD_PREFIX 影响）：
+ * 管理接口（始终在根路径）：
  *   GET    /__health                    探活 + 打印 logDir / buffer 容量
  *   GET    /__session                   查看所有缓存的 session
  *   DELETE /__session                   清掉所有 session（强制下次重新握手）
@@ -24,7 +26,7 @@
  *
  * 明文落盘：
  *   解密成功的明文会写到 LOG_DIR（默认 ~/mitm_ecdh_logs），文件名格式与
- *   ecdh_addon.py 的 _log_pair 完全一致：
+ *   mitm_ecdh_addon.py 的 _log_pair 完全一致：
  *     <YYYYMMDD-HHMMSS>_<pairId>_<REQ|RESP>_<safePath>.json
  *   mitmproxy addon 和 node-proxy 可以共用这一个目录，按时间排序混看不会乱。
  *   禁用落盘：LOG_TO_FILE=false
@@ -42,48 +44,182 @@ const path = require('path');
 
 // ==================== 配置 ====================
 
-const CONFIG = {
-  listenHost: process.env.LISTEN_HOST || '127.0.0.1',
-  listenPort: Number(process.env.LISTEN_PORT || 8888),
+const PATH_AES_KEY = Buffer.from('cava0430cava0430', 'utf8');
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 
-  // 真实业务服务端 base url，必填
-  targetBase: (process.env.TARGET_BASE || 'https://CHANGE-ME.example.com').replace(/\/+$/, ''),
-
-  handshakePath: process.env.HANDSHAKE_PATH || '/kiti-gateway/api/anon/handshake',
-
-  // 客户端调用本服务时的路径前缀；空字符串 = 透明转发
-  // 例：FORWARD_PREFIX=/proxy  →  POST /proxy/api/foo  转发到  TARGET_BASE/api/foo
-  forwardPrefix: (process.env.FORWARD_PREFIX || '').replace(/\/+$/, ''),
-
-  // sign 拼接顺序，与 ecdh_addon.py 保持一致；统一小写
-  signHeaderOrder: (process.env.SIGN_HEADER_ORDER || 'versionname,digital-union-device-id,deviceid,token')
-    .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
-
-  // 上游请求超时（毫秒）。上游挂死会让 handshakeInflight 锁死整条指纹，
-  // 所有后续请求一起堵在 inflight.get() 上；给一个兜底超时让链路自愈。
-  // 注：session 的 TTL 由服务端握手响应里的 expireSeconds 决定（严格模式，
-  // 拿不到就直接握手失败），本地不再兜底一个"猜的 TTL"。
-  upstreamTimeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS || 30000),
-
-  // 上游 https 自签证书时打开
-  insecureUpstream: process.env.INSECURE_UPSTREAM === '1',
-
-  // 明文落盘目录；默认与 ecdh_addon.py 的 LOG_DIR 保持一致，方便两边对账
-  logDir: process.env.LOG_DIR || path.join(os.homedir(), 'mitm_ecdh_logs'),
-  // 是否落盘明文；默认 true（内部测试工具本来就是用来看明文的）
-  logToFile: String(process.env.LOG_TO_FILE || 'true').toLowerCase() !== 'false',
-  // 每个落盘/buffer 条目的 body 字节上限（防止超大 body 吃爆磁盘/内存）
-  logBodyMaxBytes: Number(process.env.LOG_BODY_MAX_BYTES || 512 * 1024),
-  // GET /__last 环形 buffer 容量
-  lastBufferSize: Number(process.env.LAST_BUFFER_SIZE || 50),
-
-  ivLen: 12,
-  ivB64Len: 16,
-  tagLen: 16,
+const PROFILES = {
+  kiti: {
+    name: 'kiti',
+    handshakePath: '/kiti-gateway/api/anon/handshake',
+    sessionHeaderName: 'x-session-id',
+    signHeaderName: 'x-session-sign',
+    signInputAliases: [
+      ['versionname'],
+      ['digital-union-device-id'],
+      ['deviceid'],
+      ['token'],
+    ],
+    defaultHeaders: {},
+    obfuscateUpstreamPaths: false,
+    displayObfuscatedPaths: false,
+  },
+  cava: {
+    name: 'cava',
+    handshakePath: '/v2/ai/file/status/refresh',
+    sessionHeaderName: 'cava-session',
+    signHeaderName: 'cava-sign',
+    signInputAliases: [
+      ['cava-versionname', 'versionname'],
+      ['cava-digital-id', 'digital-union-device-id'],
+      ['cava-deviceid', 'deviceid'],
+      ['cava-token', 'token'],
+    ],
+    defaultHeaders: {
+      'app-id': 'CAVA',
+      'cava-simcountry': 'CN',
+      'cava-timezone': 'Asia/Shanghai',
+      'user-agent': 'Cava/1 CFNetwork/3860.500.112 Darwin/25.4.0',
+      'cava-versionname': '3.40.0',
+      'bundle-id': '123',
+      'cava-lang': 'tr',
+      'cava-platform': '2',
+      accept: '*/*',
+      'content-type': 'application/json; charset=utf-8; origin-type="application/json"',
+    },
+    obfuscateUpstreamPaths: true,
+    displayObfuscatedPaths: true,
+  },
 };
 
-// 启动时建一次日志目录，失败就降级为"不落盘"
-if (CONFIG.logToFile) {
+function profileEnvName(profile, name) {
+  return `${profile.name.toUpperCase()}_${name}`;
+}
+
+function profileEnv(env, profile, name, fallback = '') {
+  const scoped = env[profileEnvName(profile, name)];
+  if (scoped != null && scoped !== '') return scoped;
+  return fallback;
+}
+
+function signAliasesFromEnv(profile, env = process.env, allowGlobal = true) {
+  const raw = profileEnv(
+    env,
+    profile,
+    'SIGN_HEADER_ORDER',
+    allowGlobal ? (env.SIGN_HEADER_ORDER || '') : '',
+  );
+  if (!raw.trim()) return profile.signInputAliases;
+  return raw.split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean)
+    .map(name => [name]);
+}
+
+function boolValue(raw, fallback) {
+  if (raw == null || raw === '') return fallback;
+  return ['1', 'true', 'yes', 'on'].includes(String(raw).toLowerCase());
+}
+
+function boolFromEnv(name, fallback, env = process.env) {
+  return boolValue(env[name], fallback);
+}
+
+function profileBoolFromEnv(profile, name, fallback, env = process.env, allowGlobal = true) {
+  const scoped = env[profileEnvName(profile, name)];
+  if (scoped != null && scoped !== '') return boolValue(scoped, fallback);
+  if (allowGlobal) return boolFromEnv(name, fallback, env);
+  return fallback;
+}
+
+function createRuntimeConfig(env = process.env) {
+  return {
+    listenHost: env.LISTEN_HOST || '127.0.0.1',
+    listenPort: Number(env.LISTEN_PORT || 8888),
+
+    upstreamTimeoutMs: Number(env.UPSTREAM_TIMEOUT_MS || 30000),
+    insecureUpstream: env.INSECURE_UPSTREAM === '1',
+
+    logDir: env.LOG_DIR || path.join(os.homedir(), 'mitm_ecdh_logs'),
+    logToFile: String(env.LOG_TO_FILE || 'true').toLowerCase() !== 'false',
+    logBodyMaxBytes: Number(env.LOG_BODY_MAX_BYTES || 512 * 1024),
+    lastBufferSize: Number(env.LAST_BUFFER_SIZE || 50),
+
+    ivLen: 12,
+    ivB64Len: 16,
+    tagLen: 16,
+  };
+}
+
+function createConfig(env = process.env, profileName) {
+  const activeProfile = PROFILES[profileName];
+  if (!activeProfile) throw new Error(`unknown profile=${profileName}`);
+  const targetBaseEnv = `${activeProfile.name.toUpperCase()}_TARGET_BASE`;
+  const runtime = createRuntimeConfig(env);
+  return {
+    ...runtime,
+
+    // 真实业务服务端 base url，必填
+    targetBase: (env[targetBaseEnv] || env.TARGET_BASE || 'https://CHANGE-ME.example.com').replace(/\/+$/, ''),
+
+    profile: activeProfile.name,
+    handshakePath: profileEnv(
+      env,
+      activeProfile,
+      'HANDSHAKE_PATH',
+      activeProfile.handshakePath,
+    ),
+
+    sessionHeaderName: profileEnv(
+      env,
+      activeProfile,
+      'SESSION_HEADER_NAME',
+      activeProfile.sessionHeaderName,
+    ).toLowerCase(),
+    signHeaderName: profileEnv(
+      env,
+      activeProfile,
+      'SIGN_HEADER_NAME',
+      activeProfile.signHeaderName,
+    ).toLowerCase(),
+    signInputAliases: signAliasesFromEnv(activeProfile, env, false),
+    defaultHeaders: activeProfile.defaultHeaders,
+    obfuscateUpstreamPaths: profileBoolFromEnv(
+      activeProfile,
+      'OBFUSCATE_UPSTREAM_PATHS',
+      activeProfile.obfuscateUpstreamPaths,
+      env,
+      false,
+    ),
+    displayObfuscatedPaths: activeProfile.displayObfuscatedPaths,
+
+    // Runtime fields come from createRuntimeConfig(); profile fields are
+    // selected only by the explicit /kiti or /cava route.
+  };
+}
+
+const CONFIG = createRuntimeConfig();
+const PROFILE_CONFIGS = {
+  kiti: createConfig(process.env, 'kiti'),
+  cava: createConfig(process.env, 'cava'),
+};
+const SESSION_AND_SIGN_HEADER_ALIASES = buildSessionAndSignHeaderAliases(PROFILE_CONFIGS);
+
+function buildSessionAndSignHeaderAliases(profileConfigs = PROFILE_CONFIGS) {
+  const aliases = new Set();
+  for (const profile of Object.values(PROFILES)) {
+    aliases.add(profile.sessionHeaderName.toLowerCase());
+    aliases.add(profile.signHeaderName.toLowerCase());
+  }
+  for (const config of Object.values(profileConfigs)) {
+    aliases.add(config.sessionHeaderName.toLowerCase());
+    aliases.add(config.signHeaderName.toLowerCase());
+  }
+  return aliases;
+}
+
+function initRuntime() {
+  // 启动时建一次日志目录，失败就降级为"不落盘"
+  if (!CONFIG.logToFile) return;
   try {
     fs.mkdirSync(CONFIG.logDir, { recursive: true });
   } catch (e) {
@@ -115,9 +251,35 @@ const SKIP_RESP_HEADERS = new Set([
 const sessionStore = new Map();      // cacheKey -> { sessionId, sharedKey, createdAt }
 const handshakeInflight = new Map(); // cacheKey -> Promise
 
-function buildSessionCacheKey(reqHeaders) {
-  const parts = CONFIG.signHeaderOrder.map(h => reqHeaders[h] || '');
-  return crypto.createHash('sha1').update(parts.join('|')).digest('hex');
+function headerValue(headers, aliases) {
+  for (const name of aliases) {
+    const value = headers[String(name).toLowerCase()];
+    if (value != null && value !== '') return String(value);
+  }
+  return '';
+}
+
+function requireProfileConfig(config, caller) {
+  if (!config || !config.profile || !config.signInputAliases || !config.defaultHeaders) {
+    throw new Error(`${caller}: profile config required`);
+  }
+  return config;
+}
+
+function withProfileDefaultHeaders(reqHeaders, config) {
+  requireProfileConfig(config, 'withProfileDefaultHeaders');
+  const out = { ...reqHeaders };
+  for (const [k, v] of Object.entries(config.defaultHeaders)) {
+    const key = k.toLowerCase();
+    if (out[key] == null || out[key] === '') out[key] = v;
+  }
+  return out;
+}
+
+function buildSessionCacheKey(reqHeaders, config) {
+  requireProfileConfig(config, 'buildSessionCacheKey');
+  const parts = config.signInputAliases.map(aliases => headerValue(reqHeaders, aliases));
+  return crypto.createHash('sha1').update(`${config.profile}|${parts.join('|')}`).digest('hex');
 }
 
 function isSessionFresh(s) {
@@ -196,31 +358,34 @@ function packIvCt(iv, ct) {
 // sign 自带独立随机 IV，base64 长度 = 80（12B IV + 32B ct + 16B tag）。
 // sign 的 IV 跟 body 的 IV 完全无关，不共用。
 // 服务端解析 sign 时从 Base64 前 12 字节拿 IV，再用 shared key 解出 md5hex 比对。
-function computeSign(reqHeaders, sharedKey) {
+function computeSign(reqHeaders, sharedKey, config) {
+  requireProfileConfig(config, 'computeSign');
   // 用原始 req.headers（Node http 给的就是全小写），不混用大小写
-  const parts = CONFIG.signHeaderOrder.map(h => reqHeaders[h] || '');
+  const parts = config.signInputAliases.map(aliases => headerValue(reqHeaders, aliases));
   const md5hex = crypto.createHash('md5').update(parts.join(''), 'utf8').digest('hex');
 
-  const signIv = crypto.randomBytes(CONFIG.ivLen);
+  const signIv = crypto.randomBytes(config.ivLen);
   const ct = aesGcmEncrypt(sharedKey, signIv, Buffer.from(md5hex, 'utf8'));
   return packIvCt(signIv, ct);
 }
 
 // ==================== HTTP 工具 ====================
 
-function buildFwdHeaders(reqHeaders, extra = {}) {
+function buildFwdHeaders(reqHeaders, extra = {}, sessionAndSignHeaderAliases = SESSION_AND_SIGN_HEADER_ALIASES) {
   const out = {};
   for (const [k, v] of Object.entries(reqHeaders)) {
-    if (SKIP_REQ_FWD_HEADERS.has(k.toLowerCase())) continue;
+    const lower = k.toLowerCase();
+    if (SKIP_REQ_FWD_HEADERS.has(lower)) continue;
+    if (sessionAndSignHeaderAliases.has(lower)) continue;
     out[k] = v;
   }
   return Object.assign(out, extra);
 }
 
-function forwardUpstream(method, pathAndQuery, headers, bodyBuf) {
+function forwardUpstream(config, method, pathAndQuery, headers, bodyBuf) {
   return new Promise((resolve, reject) => {
     // 用字符串拼，避免 new URL(path, base) 把 baseURL 已有的 path 吞掉
-    const u = new URL(CONFIG.targetBase + pathAndQuery);
+    const u = new URL(config.targetBase + pathAndQuery);
     const lib = u.protocol === 'https:' ? https : http;
 
     const fwdHeaders = { ...headers };
@@ -233,8 +398,8 @@ function forwardUpstream(method, pathAndQuery, headers, bodyBuf) {
       port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search,
       headers: fwdHeaders,
-      rejectUnauthorized: !CONFIG.insecureUpstream,
-      timeout: CONFIG.upstreamTimeoutMs,
+      rejectUnauthorized: !config.insecureUpstream,
+      timeout: config.upstreamTimeoutMs,
     }, (res) => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
@@ -246,7 +411,7 @@ function forwardUpstream(method, pathAndQuery, headers, bodyBuf) {
     });
     req.on('timeout', () => {
       // destroy(err) 会在下一 tick 触发 'error' 事件，下面的 on('error', reject) 接住。
-      req.destroy(new Error(`upstream timeout after ${CONFIG.upstreamTimeoutMs}ms`));
+      req.destroy(new Error(`upstream timeout after ${config.upstreamTimeoutMs}ms`));
     });
     req.on('error', reject);
     if (bodyBuf && bodyBuf.length) req.write(bodyBuf);
@@ -301,7 +466,7 @@ function sendJson(res, statusCode, obj) {
 // ==================== QA Recorder ====================
 // 给测试工程师的两个能力：
 //   1) 内存环形 buffer：暴露为 GET /__last，最近 N 次 forward 的明文 req/resp 摘要
-//   2) 磁盘落盘：文件名格式与 ecdh_addon.py 的 _log_pair 完全一致
+//   2) 磁盘落盘：文件名格式与 mitm_ecdh_addon.py 的 _log_pair 完全一致
 //      → ~/mitm_ecdh_logs/<YYYYMMDD-HHMMSS>_<pairId>_<REQ|RESP>_<safePath>.json
 //      这样 mitmproxy 端和 node-proxy 端写到同一目录、按时间排序混看也不会乱
 
@@ -324,6 +489,77 @@ function pySafePath(pathOnly) {
   // 复刻 Python: path.strip("/").replace("/", "_") or "root"
   const s = pathOnly.replace(/^\/+|\/+$/g, '').replace(/\//g, '_');
   return s || 'root';
+}
+
+function base58Encode(buf) {
+  let n = BigInt('0x' + (buf.toString('hex') || '0'));
+  let out = '';
+  while (n > 0n) {
+    const rem = Number(n % 58n);
+    n /= 58n;
+    out = BASE58_ALPHABET[rem] + out;
+  }
+  let leadingZeros = 0;
+  for (const b of buf) {
+    if (b !== 0) break;
+    leadingZeros++;
+  }
+  return '1'.repeat(leadingZeros) + (out || '1');
+}
+
+function base58Decode(text) {
+  let n = 0n;
+  for (const ch of text) {
+    const idx = BASE58_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new Error(`invalid base58 char ${ch}`);
+    n = n * 58n + BigInt(idx);
+  }
+  let hex = n.toString(16);
+  if (hex.length % 2) hex = '0' + hex;
+  const body = n === 0n ? Buffer.alloc(0) : Buffer.from(hex, 'hex');
+  let leadingZeros = 0;
+  for (const ch of text) {
+    if (ch !== '1') break;
+    leadingZeros++;
+  }
+  return Buffer.concat([Buffer.alloc(leadingZeros), body]);
+}
+
+function obfuscatePath(pathOnly) {
+  const plain = Buffer.from(pathOnly.replace(/^\/+|\/+$/g, ''), 'utf8');
+  const cipher = crypto.createCipheriv('aes-128-ecb', PATH_AES_KEY, null);
+  const ct = Buffer.concat([cipher.update(plain), cipher.final()]);
+  return base58Encode(ct);
+}
+
+function deobfuscatePath(obfuscated) {
+  const decipher = crypto.createDecipheriv('aes-128-ecb', PATH_AES_KEY, null);
+  const padded = Buffer.concat([
+    decipher.update(base58Decode(obfuscated.replace(/^\/+|\/+$/g, ''))),
+    decipher.final(),
+  ]);
+  return padded.toString('utf8');
+}
+
+function displayPathForLog(pathAndQuery, config = CONFIG) {
+  if (!config.displayObfuscatedPaths) return pathAndQuery;
+  const [pathOnly, query = ''] = pathAndQuery.split('?');
+  const candidate = pathOnly.replace(/^\/+|\/+$/g, '');
+  if (!candidate || candidate.includes('/')) return pathAndQuery;
+  try {
+    const plain = deobfuscatePath(candidate);
+    return `/${plain.replace(/^\/+|\/+$/g, '')}${query ? '?' + query : ''}`;
+  } catch {
+    return pathAndQuery;
+  }
+}
+
+function upstreamPathForTarget(targetPath, config = CONFIG) {
+  if (!config.obfuscateUpstreamPaths) return targetPath;
+  const [pathOnly, query = ''] = targetPath.split('?');
+  if (pathOnly === config.handshakePath) return targetPath;
+  const obfuscated = '/' + obfuscatePath(pathOnly);
+  return obfuscated + (query ? '?' + query : '');
 }
 
 function prettyPlaintext(buf) {
@@ -395,6 +631,7 @@ function briefEntry(e) {
     ts: e.ts,
     method: e.method,
     path: e.path,
+    upstreamPath: e.upstreamPath,
     status: e.status,
     durationMs: e.durationMs,
     sessionId: e.sessionId,
@@ -412,9 +649,10 @@ function briefEntry(e) {
 
 // ==================== Session 管理 ====================
 
-async function ensureSession(reqHeaders, { force = false } = {}) {
+async function ensureSession(reqHeaders, config, { force = false } = {}) {
   sweepExpiredSessions();  // 惰性清理，避免 sessionStore 单向膨胀
-  const key = buildSessionCacheKey(reqHeaders);
+  const profileHeaders = withProfileDefaultHeaders(reqHeaders, config);
+  const key = buildSessionCacheKey(profileHeaders, config);
 
   if (force) {
     sessionStore.delete(key);
@@ -440,9 +678,9 @@ async function ensureSession(reqHeaders, { force = false } = {}) {
   const p = (async () => {
     const { privateKey, pubDer } = genEcKeyPair();
     const reqBody = Buffer.from(JSON.stringify({ clientPubKey: pubDer.toString('base64') }));
-    const upHeaders = buildFwdHeaders(reqHeaders, { 'content-type': 'application/json' });
+    const upHeaders = buildFwdHeaders(profileHeaders, { 'content-type': 'application/json' });
 
-    const upstream = await forwardUpstream('POST', CONFIG.handshakePath, upHeaders, reqBody);
+    const upstream = await forwardUpstream(config, 'POST', config.handshakePath, upHeaders, reqBody);
     const upBody = maybeDecompress(upstream.body, upstream.headers);
     const upJson = safeJsonParse(upBody);
     const result = upJson?.result || {};
@@ -483,21 +721,25 @@ async function ensureSession(reqHeaders, { force = false } = {}) {
 
 // ==================== 路径处理 ====================
 
-function stripForwardPrefix(urlPath) {
-  if (!CONFIG.forwardPrefix) return urlPath;
-  if (urlPath === CONFIG.forwardPrefix) return '/';
-  if (urlPath.startsWith(CONFIG.forwardPrefix + '/')) return urlPath.slice(CONFIG.forwardPrefix.length);
-  if (urlPath.startsWith(CONFIG.forwardPrefix + '?')) return '/' + urlPath.slice(CONFIG.forwardPrefix.length);
-  return null; // 不在前缀下
+function routeProfile(urlPath) {
+  const u = new URL(urlPath, 'http://_');
+  const m = u.pathname.match(/^\/(kiti|cava)(\/.*)?$/);
+  if (!m) return null;
+  return {
+    profileName: m[1],
+    targetPath: (m[2] || '/') + u.search,
+  };
 }
 
 // ==================== 业务 handler ====================
 
-async function handleManualHandshake(req, _body, res) {
-  const sess = await ensureSession(req.headers, { force: true });
-  const key = buildSessionCacheKey(req.headers);
+async function handleManualHandshake(req, _body, res, config) {
+  const profileHeaders = withProfileDefaultHeaders(req.headers, config);
+  const sess = await ensureSession(profileHeaders, config, { force: true });
+  const key = buildSessionCacheKey(profileHeaders, config);
   sendJson(res, 200, {
     ok: true,
+    profile: config.profile,
     sessionId: sess.sessionId,
     sharedKeyPreview: sess.sharedKey.toString('hex').slice(0, 16),
     createdAt: sess.createdAt,
@@ -505,22 +747,24 @@ async function handleManualHandshake(req, _body, res) {
   });
 }
 
-async function handleForward(req, body, res, targetPath) {
+async function handleForward(req, body, res, targetPath, config) {
   const pairId = makePairId();
   const t0 = Date.now();
-  const pathOnly = targetPath.split('?')[0];
+  const displayPath = displayPathForLog(targetPath, config);
+  const displayPathOnly = displayPath.split('?')[0];
+  const profileHeaders = withProfileDefaultHeaders(req.headers, config);
 
-  const session = await ensureSession(req.headers);
-  const cacheKey = buildSessionCacheKey(req.headers);
+  const session = await ensureSession(profileHeaders, config);
+  const cacheKey = buildSessionCacheKey(profileHeaders, config);
 
   // 客户端发的是明文 body（可以是 JSON、可以是空）
   const plaintext = body && body.length ? body : Buffer.from('{}');
 
   // 记录明文 REQ（空 body 不落盘/不进 buffer，避免一堆 "{}" 噪音）
   const reqPretty = body && body.length ? prettyPlaintext(plaintext) : null;
-  if (reqPretty) writePlaintextFile(pairId, 'REQ', pathOnly, reqPretty.text);
+  if (reqPretty) writePlaintextFile(pairId, 'REQ', displayPathOnly, reqPretty.text);
 
-  const iv = crypto.randomBytes(CONFIG.ivLen);
+  const iv = crypto.randomBytes(config.ivLen);
   const ct = aesGcmEncrypt(session.sharedKey, iv, plaintext);
 
   // 新协议：body 只有 data，sign 走 X-Session-Sign 头
@@ -534,15 +778,24 @@ async function handleForward(req, body, res, targetPath) {
     ? `application/json; charset=utf-8; origin-type="${originCt}"`
     : 'application/json; charset=utf-8';
 
-  const upstreamHeaders = buildFwdHeaders(req.headers, {
+  const headersForSign = {
+    ...profileHeaders,
     'content-type': outgoingCt,
-    'x-session-id': session.sessionId,
-    'x-session-sign': computeSign(req.headers, session.sharedKey),
+    [config.sessionHeaderName]: session.sessionId,
+  };
+  headersForSign[config.signHeaderName] = computeSign(headersForSign, session.sharedKey, config);
+
+  const upstreamHeaders = buildFwdHeaders(headersForSign, {
+    'content-type': outgoingCt,
+    [config.sessionHeaderName]: session.sessionId,
+    [config.signHeaderName]: headersForSign[config.signHeaderName],
   });
 
+  const upstreamPath = upstreamPathForTarget(targetPath, config);
   const upstream = await forwardUpstream(
+    config,
     req.method,
-    targetPath,
+    upstreamPath,
     upstreamHeaders,
     Buffer.from(JSON.stringify(wrapped)),
   );
@@ -565,7 +818,7 @@ async function handleForward(req, body, res, targetPath) {
   // 解密失败必须显式改成 5xx，不能让 Apifox 断言把 200 + __decrypt_error 判成功。
   let statusOverride = null;
 
-  if (upJson && typeof upJson.data === 'string' && upJson.data.length > CONFIG.ivB64Len) {
+  if (upJson && typeof upJson.data === 'string' && upJson.data.length > config.ivB64Len) {
     try {
       const { iv: rIv, ct: rCt } = splitIvCt(upJson.data);
       const pt = aesGcmDecrypt(session.sharedKey, rIv, rCt);
@@ -574,7 +827,7 @@ async function handleForward(req, body, res, targetPath) {
       catch { upJson.data = ptText; }
       respPretty = prettyPlaintext(pt);
       decryptOk = true;
-      console.log(`[resp] ${req.method} ${pathOnly} pair=${pairId} decrypted ok`);
+      console.log(`[resp] ${req.method} ${displayPathOnly} pair=${pairId} decrypted ok`);
       outBody = Buffer.from(JSON.stringify(upJson));
       respHeaders['content-type'] = 'application/json; charset=utf-8';
     } catch (e) {
@@ -603,7 +856,7 @@ async function handleForward(req, body, res, targetPath) {
 
   // 只有"真的解密到明文"才算 RESP 落盘；未解密的错误页不污染 Python 侧格式一致性
   if (decryptOk === true && respPretty) {
-    writePlaintextFile(pairId, 'RESP', pathOnly, respPretty.text);
+    writePlaintextFile(pairId, 'RESP', displayPathOnly, respPretty.text);
   }
 
   const finalStatus = statusOverride || upstream.statusCode || 200;
@@ -615,7 +868,8 @@ async function handleForward(req, body, res, targetPath) {
     id: pairId,
     ts: new Date().toISOString(),
     method: req.method,
-    path: pathOnly,
+    path: displayPathOnly,
+    upstreamPath: upstreamPath.split('?')[0],
     status: finalStatus,
     durationMs: Date.now() - t0,
     sessionId: session.sessionId,
@@ -642,9 +896,22 @@ const server = http.createServer(async (req, res) => {
     if (req.url === '/__health' && req.method === 'GET') {
       return sendJson(res, 200, {
         ok: true,
-        target: CONFIG.targetBase,
-        handshakePath: CONFIG.handshakePath,
-        forwardPrefix: CONFIG.forwardPrefix || '(none)',
+        routes: {
+          kiti: {
+            target: PROFILE_CONFIGS.kiti.targetBase,
+            handshakePath: PROFILE_CONFIGS.kiti.handshakePath,
+            sessionHeader: PROFILE_CONFIGS.kiti.sessionHeaderName,
+            signHeader: PROFILE_CONFIGS.kiti.signHeaderName,
+            obfuscateUpstreamPaths: PROFILE_CONFIGS.kiti.obfuscateUpstreamPaths,
+          },
+          cava: {
+            target: PROFILE_CONFIGS.cava.targetBase,
+            handshakePath: PROFILE_CONFIGS.cava.handshakePath,
+            sessionHeader: PROFILE_CONFIGS.cava.sessionHeaderName,
+            signHeader: PROFILE_CONFIGS.cava.signHeaderName,
+            obfuscateUpstreamPaths: PROFILE_CONFIGS.cava.obfuscateUpstreamPaths,
+          },
+        },
         logDir: CONFIG.logToFile ? CONFIG.logDir : '(disabled)',
         lastBuffer: { size: lastBuffer.length, cap: CONFIG.lastBufferSize },
       });
@@ -700,23 +967,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     // -------- 业务路由 --------
-    const stripped = stripForwardPrefix(req.url);
-    if (stripped === null) {
+    const routed = routeProfile(req.url);
+    if (routed === null) {
       sendJson(res, 404, {
-        error: 'path not under FORWARD_PREFIX',
-        forwardPrefix: CONFIG.forwardPrefix,
-        hint: 'use /__health, /__session, /__last, or call under FORWARD_PREFIX',
+        error: 'path not under /kiti or /cava',
+        hint: 'use /__health, /__session, /__last, or call /kiti/<path> or /cava/<path>',
       });
       return;
     }
 
-    const targetPath = stripped;
+    const config = PROFILE_CONFIGS[routed.profileName];
+    const targetPath = routed.targetPath;
     const pathOnly = targetPath.split('?')[0];
 
-    if (pathOnly === CONFIG.handshakePath) {
-      await handleManualHandshake(req, body, res);
+    if (pathOnly === config.handshakePath) {
+      await handleManualHandshake(req, body, res, config);
     } else {
-      await handleForward(req, body, res, targetPath);
+      await handleForward(req, body, res, targetPath, config);
     }
   } catch (e) {
     console.error('[err]', e);
@@ -726,17 +993,47 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(CONFIG.listenPort, CONFIG.listenHost, () => {
-  console.log(`[ecdh-proxy] listening   http://${CONFIG.listenHost}:${CONFIG.listenPort}`);
-  console.log(`[ecdh-proxy] target      ${CONFIG.targetBase}`);
-  console.log(`[ecdh-proxy] handshake   ${CONFIG.handshakePath}`);
-  console.log(`[ecdh-proxy] forward fx  ${CONFIG.forwardPrefix || '(none, transparent)'}`);
-  console.log(`[ecdh-proxy] sign hdrs   ${CONFIG.signHeaderOrder.join(' + ')}`);
-  console.log(`[ecdh-proxy] sess ttl    from upstream expireSeconds (strict, no fallback)`);
-  console.log(`[ecdh-proxy] upstream to ${CONFIG.upstreamTimeoutMs}ms`);
-  console.log(`[ecdh-proxy] log dir     ${CONFIG.logToFile ? CONFIG.logDir : '(disabled)'}`);
-  console.log(`[ecdh-proxy] last buf    ${CONFIG.lastBufferSize}`);
-  if (CONFIG.targetBase.includes('CHANGE-ME')) {
-    console.warn('[ecdh-proxy] !! TARGET_BASE 还没设置，去 .env 改或者 export 一下');
-  }
-});
+function startServer() {
+  initRuntime();
+  return server.listen(CONFIG.listenPort, CONFIG.listenHost, () => {
+    console.log(`[ecdh-proxy] listening   http://${CONFIG.listenHost}:${CONFIG.listenPort}`);
+    for (const name of ['kiti', 'cava']) {
+      const cfg = PROFILE_CONFIGS[name];
+      console.log(`[ecdh-proxy] /${name} target   ${cfg.targetBase}`);
+      console.log(`[ecdh-proxy] /${name} hs       ${cfg.handshakePath}`);
+      console.log(`[ecdh-proxy] /${name} session  ${cfg.sessionHeaderName}`);
+      console.log(`[ecdh-proxy] /${name} sign     ${cfg.signHeaderName}`);
+      console.log(`[ecdh-proxy] /${name} inputs   ${cfg.signInputAliases.map(a => a.join('/')).join(' + ')}`);
+      console.log(`[ecdh-proxy] /${name} obf      ${cfg.obfuscateUpstreamPaths ? 'on' : 'off'}`);
+    }
+    console.log(`[ecdh-proxy] sess ttl    from upstream expireSeconds (strict, no fallback)`);
+    console.log(`[ecdh-proxy] upstream to ${CONFIG.upstreamTimeoutMs}ms`);
+    console.log(`[ecdh-proxy] log dir     ${CONFIG.logToFile ? CONFIG.logDir : '(disabled)'}`);
+    console.log(`[ecdh-proxy] last buf    ${CONFIG.lastBufferSize}`);
+    if (PROFILE_CONFIGS.kiti.targetBase.includes('CHANGE-ME') ||
+        PROFILE_CONFIGS.cava.targetBase.includes('CHANGE-ME')) {
+      console.warn('[ecdh-proxy] !! TARGET_BASE 还没设置，去 .env 改或者 export 一下');
+    }
+  });
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = {
+  server,
+  startServer,
+  __test: {
+    createRuntimeConfig,
+    createConfig,
+    buildSessionAndSignHeaderAliases,
+    routeProfile,
+    withProfileDefaultHeaders,
+    buildSessionCacheKey,
+    buildFwdHeaders,
+    computeSign,
+    displayPathForLog,
+    upstreamPathForTarget,
+  },
+};
