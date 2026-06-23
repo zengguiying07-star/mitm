@@ -1,0 +1,17 @@
+{
+  "name": "ecdh-aes-gcm-local-proxy",
+  "version": "0.2.0",
+  "description": "本地 ECDH(P-256) + AES-256-GCM 加解密代理，给 Apifox/Postman/JMeter 用，明文进，明文出",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node --env-file=.env server.js",
+    "dev": "node --env-file=.env --watch server.js",
+    "test": "node unit-test.js && node smoke-test.js",
+    "test:unit": "node unit-test.js",
+    "test:smoke": "node smoke-test.js"
+  },
+  "engines": {
+    "node": ">=20.6"
+  }
+}
